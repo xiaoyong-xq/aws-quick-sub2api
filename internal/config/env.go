@@ -130,6 +130,7 @@ func ApplyEnv(cfg *Config, lookup LookupEnv) ([]string, error) {
 		{"KEEP_SESSIONS", boolean(&cfg.KeepSessions)},
 		{"SESSION_REUSE", boolean(&cfg.SessionReuse)},
 		{"SESSION_TTL", duration(&cfg.SessionTTL)},
+		{"USAGE_LIMIT_COOLDOWN", duration(&cfg.UsageLimitCooldown)},
 		{"OAUTH_PROVIDER", text(&cfg.OAuth.Provider)},
 		{"OAUTH_STAGE", text(&cfg.OAuth.BuildStage)},
 		{"OAUTH_REGION", text(&cfg.OAuth.Region)},

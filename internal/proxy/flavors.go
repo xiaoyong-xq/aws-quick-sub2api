@@ -749,6 +749,16 @@ func (s *streamWriter) done() {
 
 // streamError ends a stream with an error in the dialect's shape.
 func (s *streamWriter) streamError(message string) {
+	s.streamErrorStatus(http.StatusBadGateway, "upstream_error", message)
+}
+
+// streamErrorStatus reports an in-stream error with the error type that
+// matches status, so a caller that already received 200 headers can still
+// tell a rate limit or a rejected request from an upstream failure.
+func (s *streamWriter) streamErrorStatus(status int, code, message string) {
+	if code == "" {
+		code = "upstream_error"
+	}
 	if s.flavor == wireChat && s.started {
 		// Close the choice so strict clients do not see an unterminated one.
 		s.data(map[string]any{
@@ -769,20 +779,24 @@ func (s *streamWriter) streamError(message string) {
 		s.closeTextBlock()
 		s.event("error", map[string]any{
 			"type":  "error",
-			"error": map[string]any{"type": "api_error", "message": message},
+			"error": map[string]any{"type": anthropicErrorType(status), "message": message},
 		})
 	case wireResponses:
 		s.event("error", map[string]any{
 			"type":    "error",
-			"code":    "upstream_error",
+			"code":    code,
 			"message": message,
 			"param":   nil,
 		})
 	default:
+		errType := openAIErrorType(status)
+		if status >= 500 {
+			errType = "upstream_error"
+		}
 		s.data(map[string]any{"error": map[string]any{
 			"message": message,
-			"type":    "upstream_error",
-			"code":    "upstream_error",
+			"type":    errType,
+			"code":    code,
 		}})
 		s.writeLine("data: [DONE]\n\n")
 	}

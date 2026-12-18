@@ -110,10 +110,14 @@ type Config struct {
 	// InstructionChannel selects how caller instructions reach the model:
 	// "custom_prompt" (desktop/plugin-verified channel, default) or "user_text"
 	// (legacy behavior: instructions prepended to the user turn).
-	InstructionChannel string     `json:"instruction_channel"`
-	KeepSessions       bool       `json:"keep_sessions"`
-	SessionReuse       bool       `json:"session_reuse"`
-	SessionTTL         Duration   `json:"session_ttl"`
+	InstructionChannel string   `json:"instruction_channel"`
+	KeepSessions       bool     `json:"keep_sessions"`
+	SessionReuse       bool     `json:"session_reuse"`
+	SessionTTL         Duration `json:"session_ttl"`
+	// UsageLimitCooldown is how long an account sits out of rotation after
+	// Quick reports its usage window exhausted. In-memory only; the account is
+	// never disabled. 0 turns the cooldown off.
+	UsageLimitCooldown Duration   `json:"usage_limit_cooldown"`
 	OAuth              OAuth      `json:"oauth"`
 	WebUI              *WebUI     `json:"webui,omitempty"`
 	ProxyPool          *ProxyPool `json:"proxy_pool,omitempty"`
@@ -147,6 +151,7 @@ func Default() Config {
 		KeepSessions:          false,
 		SessionReuse:          true,
 		SessionTTL:            Duration(30 * time.Minute),
+		UsageLimitCooldown:    Duration(15 * time.Minute),
 		OAuth: OAuth{
 			Provider:     "social",
 			BuildStage:   "prod",

@@ -48,6 +48,12 @@ func retryActionFor(err error) retryAction {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrUserMessageTooLarge) {
 		return retryStop
 	}
+	if errors.Is(err, ErrContentFilter) {
+		return retryStop
+	}
+	if errors.Is(err, ErrUsageLimit) || errors.Is(err, accounts.ErrAccountCoolingDown) {
+		return retryNextAccount
+	}
 	if errors.Is(err, ErrEmptyResponse) {
 		return retryTemporary
 	}
@@ -120,8 +126,28 @@ func retryActionForCode(code string) (retryAction, bool) {
 	}
 }
 
+// quotaExhausted reports errors that mean the account's Quick usage window is
+// used up. Those accounts cool down temporarily; they are never disabled.
+func quotaExhausted(err error) bool {
+	if errors.Is(err, ErrUsageLimit) {
+		return true
+	}
+	var upstreamErr *UpstreamError
+	if !errors.As(err, &upstreamErr) {
+		return false
+	}
+	normalized := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(upstreamErr.Code)))
+	switch strings.TrimSuffix(normalized, "exception") {
+	case "usagelimit", "insufficientcredits", "insufficientquota", "quotaexceeded", "creditsexhausted":
+		return true
+	}
+	return false
+}
+
+// invalidChatRequest reports errors caused by the request itself. They are
+// returned to the caller and never recorded against the account.
 func invalidChatRequest(err error) bool {
-	if errors.Is(err, ErrUserMessageTooLarge) {
+	if errors.Is(err, ErrUserMessageTooLarge) || errors.Is(err, ErrContentFilter) {
 		return true
 	}
 	var upstreamErr *UpstreamError
@@ -141,6 +167,10 @@ func invalidChatRequest(err error) bool {
 
 func chatErrorStatus(err error) (int, string) {
 	switch {
+	case errors.Is(err, ErrContentFilter):
+		return http.StatusBadRequest, "content_filter"
+	case errors.Is(err, ErrUsageLimit), errors.Is(err, accounts.ErrAccountCoolingDown), errors.Is(err, accounts.ErrAllCoolingDown):
+		return http.StatusTooManyRequests, "rate_limit_exceeded"
 	case errors.Is(err, accounts.ErrNoAccounts), errors.Is(err, accounts.ErrNoAvailableAccounts):
 		return http.StatusUnauthorized, "upstream_session_unavailable"
 	case errors.Is(err, ErrUserMessageTooLarge):

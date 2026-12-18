@@ -494,6 +494,47 @@ func (s *Store) Get(ctx context.Context, id int64) (*Account, error) {
 	return scanAccount(row)
 }
 
+// ByEmail returns the newest account whose email matches, or sql.ErrNoRows.
+// Matching is case-insensitive and also accepts the Gmail canonical form
+// (dots in the local part ignored), because providers store the address as
+// typed while callers often pass the canonical one. Account counts are small,
+// so comparing in Go is fine.
+func (s *Store) ByEmail(ctx context.Context, email string) (*Account, error) {
+	want := strings.ToLower(strings.TrimSpace(email))
+	if want == "" {
+		return nil, sql.ErrNoRows
+	}
+	list, err := s.query(ctx, `SELECT `+columns+` FROM accounts ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if strings.ToLower(strings.TrimSpace(list[i].Email)) == want {
+			return &list[i], nil
+		}
+	}
+	canon := canonicalEmail(want)
+	for i := range list {
+		if canonicalEmail(list[i].Email) == canon {
+			return &list[i], nil
+		}
+	}
+	return nil, sql.ErrNoRows
+}
+
+func canonicalEmail(email string) string {
+	email = strings.ToLower(strings.TrimSpace(email))
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok {
+		return email
+	}
+	if domain == "gmail.com" || domain == "googlemail.com" {
+		local = strings.ReplaceAll(local, ".", "")
+		domain = "gmail.com"
+	}
+	return local + "@" + domain
+}
+
 // Delete removes one account.
 func (s *Store) Delete(ctx context.Context, id int64) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM accounts WHERE id=?`, id)

@@ -1152,6 +1152,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			log.Printf("upstream %s error=%q code=%q status=%d payload=%s frame=%s",
 				env.Type, message, code, status,
 				truncateText(string(env.Payload), 1000), truncateText(jsonStr, 1500))
+			if rejection := rejectionFromEvent(env.Type, errorText(env.Payload, message, code), code, env.Payload); rejection != nil {
+				return res, rejection
+			}
 			return res, &UpstreamError{StatusCode: status, Code: code,
 				Err: fmt.Errorf("upstream %s: %s", env.Type, errorText(env.Payload, message, code))}
 		default:

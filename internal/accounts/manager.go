@@ -39,6 +39,8 @@ type Manager struct {
 	usageRunning bool
 	usageNextRun int64
 	usageLocks   map[int64]*sync.Mutex
+
+	cool cooldowns
 }
 
 func New(st *store.Store, cfg *config.Config) *Manager {
@@ -91,12 +93,18 @@ func (m *Manager) NextExcluding(ctx context.Context, unavailable map[int64]bool)
 	}
 	start := int(m.next.Add(1)-1) % len(list)
 	var errs []string
+	cooling := 0
+	now := time.Now()
 	for i := range len(list) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		a := &list[(start+i)%len(list)]
 		if unavailable[a.ID] {
+			continue
+		}
+		if m.cool.remaining(a.ID, now) > 0 {
+			cooling++
 			continue
 		}
 		usable, err := m.ensureFresh(ctx, a)
@@ -118,6 +126,9 @@ func (m *Manager) NextExcluding(ctx context.Context, unavailable map[int64]bool)
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("%w: %s", ErrNoAvailableAccounts, strings.Join(errs, "; "))
+	}
+	if cooling > 0 {
+		return nil, ErrAllCoolingDown
 	}
 	return nil, ErrNoAvailableAccounts
 }
@@ -192,6 +203,9 @@ func (m *Manager) NextPinned(ctx context.Context, id int64) (*store.Account, err
 	if a.Disabled {
 		return nil, fmt.Errorf("account %d is disabled", id)
 	}
+	if left := m.cool.remaining(id, time.Now()); left > 0 {
+		return nil, fmt.Errorf("%w: account %d, %s left", ErrAccountCoolingDown, id, left.Round(time.Second))
+	}
 	usable, err := m.ensureFresh(ctx, a)
 	if err != nil {
 		_ = m.store.SetError(ctx, a.ID, err.Error())
@@ -201,6 +215,15 @@ func (m *Manager) NextPinned(ctx context.Context, id int64) (*store.Account, err
 		return nil, err
 	}
 	return usable, nil
+}
+
+// Lookup resolves an account by id (> 0) or by email for the
+// X-QuickWork-Account pin headers without refreshing it.
+func (m *Manager) Lookup(ctx context.Context, id int64, email string) (*store.Account, error) {
+	if id > 0 {
+		return m.store.Get(ctx, id)
+	}
+	return m.store.ByEmail(ctx, email)
 }
 
 func (m *Manager) ensureFresh(ctx context.Context, a *store.Account) (*store.Account, error) {

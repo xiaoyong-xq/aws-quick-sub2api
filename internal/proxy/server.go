@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -277,6 +278,11 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 		return
 	}
 	model := s.mapModel(req.Model)
+	pinnedAccountID, err := s.pinnedAccount(r)
+	if err != nil {
+		writeFlavorError(w, flavor, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 
 	conv, err := s.sessions.acquire(r.Context(), conversationKey(r, req, baseInstructions))
 	if err != nil {
@@ -443,6 +449,16 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 	attemptedAccounts := make(map[int64]bool)
 	refreshedAccounts := make(map[int64]bool)
 	pinnedFirst := resume && conv.accountID != 0
+	if pinnedAccountID != 0 {
+		// The caller chose the account; never fall back to another one. A
+		// conversation that lived on a different account starts over.
+		if resume && conv.accountID != pinnedAccountID {
+			log.Printf("chat %s pinned account %d differs from conversation account %d; starting a new thread", id, pinnedAccountID, conv.accountID)
+			resetConversation()
+		}
+		pinnedFirst = false
+		log.Printf("chat %s pinned account -> %d", id, pinnedAccountID)
+	}
 	var preferredAccount int64
 	selectAccount := func() (*store.Account, *Session, error) {
 		for {
@@ -451,7 +467,16 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 			}
 			var acct *store.Account
 			var selectErr error
-			if pinnedFirst || preferredAccount != 0 {
+			if pinnedAccountID != 0 {
+				if blockedAccounts[pinnedAccountID] {
+					return nil, nil, accounts.ErrNoAvailableAccounts
+				}
+				preferredAccount = 0
+				acct, selectErr = s.accounts.NextPinned(ctx, pinnedAccountID)
+				if selectErr != nil {
+					return nil, nil, selectErr
+				}
+			} else if pinnedFirst || preferredAccount != 0 {
 				accountID := preferredAccount
 				preferredAccount = 0
 				if pinnedFirst {
@@ -539,7 +564,14 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 			attemptDuration := time.Since(attemptStarted)
 			if err == nil {
 				text, toolCalls := responseOutput(res)
-				if !hasVisibleText(text) && len(toolCalls) == 0 {
+				if len(toolCalls) == 0 {
+					// Quick reports quota exhaustion and content rejection as
+					// a normal one-sentence reply; turn those into errors.
+					if rejection := rejectionFromReply(text); rejection != nil {
+						err = rejection
+					}
+				}
+				if err == nil && !hasVisibleText(text) && len(toolCalls) == 0 {
 					err = fmt.Errorf("%w (completion_tokens=%d)", ErrEmptyResponse, res.Usage.CompletionTokens)
 				}
 			}
@@ -559,6 +591,13 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 				return res, nil
 			}
 			lastErr = err
+			if quotaExhausted(err) {
+				// Temporary and in-memory only: the account is never disabled.
+				if cooldown := s.cfg.UsageLimitCooldown.Duration(); cooldown > 0 {
+					s.accounts.CoolDown(acct.ID, cooldown)
+					log.Printf("chat %s account=%s usage limit; cooling down for %s", id, accountLogLabel(acct), cooldown)
+				}
+			}
 			if !invalidChatRequest(err) && ctx.Err() == nil {
 				s.accounts.ReportFailure(ctx, acct.ID, err)
 			}
@@ -609,6 +648,7 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 			conv.reset()
 			status, code := chatErrorStatus(lastErr)
 			s.logChatDone(req.Stream, id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
+			s.setRetryAfter(w, status, usedAccount)
 			writeFlavorError(w, flavor, status, code, lastErr.Error())
 			return
 		}
@@ -655,7 +695,10 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 		}
 		if !sawVisibleText {
 			pendingText.WriteString(chunk)
-			if !hasVisibleText(pendingText.String()) {
+			// Hold back text that could still become Quick's usage-limit or
+			// content-rejection sentence, so a rejected attempt can retry
+			// on another account before anything reaches the client.
+			if !hasVisibleText(pendingText.String()) || mayBecomeRejectionReply(pendingText.String()) {
 				return
 			}
 			sawVisibleText = true
@@ -705,7 +748,16 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 	var streamedArgErrors []string
 	var streamedText strings.Builder
 	var streamedDropped, streamedDroppedName string
+	flushPendingText := func() {
+		if sawVisibleText || !hasVisibleText(pendingText.String()) {
+			return
+		}
+		sawVisibleText = true
+		sw.textDelta(pendingText.String())
+		pendingText.Reset()
+	}
 	emitToolCall := func(tc ToolCallReply) {
+		flushPendingText()
 		sw.toolCalls(replyToolCalls([]ToolCallReply{tc}))
 	}
 	acceptStreamCalls := func(calls []parsedToolCall) {
@@ -778,20 +830,15 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 		conv.reset()
 		// Once heartbeat headers are out, a JSON error status is no longer
 		// possible; fall through to the in-stream error instead.
+		status, code := chatErrorStatus(lastErr)
 		if !sw.started && !sw.headersSent {
-			status, code := http.StatusBadGateway, "upstream_error"
-			switch {
-			case errors.Is(lastErr, accounts.ErrNoAccounts):
-				status, code = http.StatusUnauthorized, "upstream_session_unavailable"
-			case errors.Is(lastErr, ErrUserMessageTooLarge):
-				status, code = http.StatusBadRequest, "request_too_large"
-			}
 			s.logChatDone(req.Stream, id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
+			s.setRetryAfter(w, status, usedAccount)
 			writeFlavorError(w, flavor, status, code, lastErr.Error())
 			return
 		}
 		s.logChatDone(req.Stream, id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
-		sw.streamError(lastErr.Error())
+		sw.streamErrorStatus(status, code, lastErr.Error())
 		return
 	}
 
@@ -864,6 +911,8 @@ func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, flavor wireFl
 		}
 		tr = resolveToolTurn(bridge, res)
 	}
+	// A reply that only looked like a rejection sentence was held back.
+	flushPendingText()
 	if !hasVisibleText(tr.OutText) && len(tr.OutTools) == 0 {
 		conv.reset()
 		errEmpty := fmt.Errorf("%w (completion_tokens=%d)", ErrEmptyResponse, res.Usage.CompletionTokens)
@@ -1105,4 +1154,59 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, message string) {
 			"code":    code,
 		},
 	})
+}
+
+// pinnedAccount resolves the X-QuickWork-Account (email) and
+// X-QuickWork-Account-Id headers. A gateway such as sub2api uses them to own
+// account selection and stickiness itself. A pinned account that does not
+// exist or is disabled fails the request instead of silently falling back to
+// rotation, so the caller never bills or debugs the wrong account.
+func (s *Server) pinnedAccount(r *http.Request) (int64, error) {
+	email := strings.TrimSpace(r.Header.Get("X-QuickWork-Account"))
+	idText := strings.TrimSpace(r.Header.Get("X-QuickWork-Account-Id"))
+	if email == "" && idText == "" {
+		return 0, nil
+	}
+	var id int64
+	if idText != "" {
+		parsed, err := strconv.ParseInt(idText, 10, 64)
+		if err != nil || parsed <= 0 {
+			return 0, errors.New("X-QuickWork-Account-Id must be a positive integer")
+		}
+		id = parsed
+	}
+	acct, err := s.accounts.Lookup(r.Context(), id, email)
+	if err != nil || acct == nil {
+		return 0, fmt.Errorf("pinned account not found: %s", strings.TrimSpace(idText+" "+email))
+	}
+	if email != "" && id > 0 && !strings.EqualFold(strings.TrimSpace(acct.Email), email) {
+		return 0, errors.New("X-QuickWork-Account and X-QuickWork-Account-Id name different accounts")
+	}
+	if acct.Disabled {
+		return 0, fmt.Errorf("pinned account %d is disabled", acct.ID)
+	}
+	return acct.ID, nil
+}
+
+// setRetryAfter tells the caller when to retry a 429 caused by an account
+// cooldown, so a gateway in front can cool down its own entry for as long.
+func (s *Server) setRetryAfter(w http.ResponseWriter, status int, acct *store.Account) {
+	if status != http.StatusTooManyRequests {
+		return
+	}
+	var wait time.Duration
+	if acct != nil {
+		wait = s.accounts.CooldownRemaining(acct.ID)
+	}
+	if wait <= 0 {
+		wait = s.accounts.SoonestCooldownEnd()
+	}
+	if wait <= 0 {
+		wait = s.cfg.UsageLimitCooldown.Duration()
+	}
+	if wait <= 0 {
+		return
+	}
+	seconds := int64((wait + time.Second - 1) / time.Second)
+	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 }
